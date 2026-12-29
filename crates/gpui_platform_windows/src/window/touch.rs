@@ -1,5 +1,4 @@
 use std::{
-    cell::RefCell,
     collections::{HashMap, VecDeque},
     rc::Rc,
     sync::OnceLock,
@@ -166,27 +165,22 @@ impl TouchTracker {
         pointer_id: u16,
         position: Point<Pixels>,
         predicted_position: Option<Point<Pixels>>,
-        timestamp: Option<Instant>,
+        timestamp: Instant,
     ) -> Option<TouchEvent> {
         let Some(TrackedPointer::Active(contact)) = self.pointers.get_mut(&pointer_id) else {
             return None;
         };
         contact.last_position = position;
-        let event_timestamp = match contact.last_timestamp {
-            Some(previous) => {
-                let next = timestamp.map_or(previous, |sample| sample.max(previous));
-                contact.last_timestamp = Some(next);
-                Some(next)
-            }
-            None => None,
-        };
+        contact.last_timestamp = contact
+            .last_timestamp
+            .map(|previous| timestamp.max(previous));
         Some(TouchEvent {
             id: contact.id,
             phase: TouchPhase::Moved,
             position,
             predicted_position,
             force: None,
-            timestamp: event_timestamp,
+            timestamp: contact.last_timestamp,
         })
     }
 
@@ -195,7 +189,7 @@ impl TouchTracker {
         pointer_id: u16,
         phase: TouchPhase,
         position: Option<Point<Pixels>>,
-        timestamp: Option<Instant>,
+        timestamp: Instant,
         next_state: Option<TrackedPointer>,
     ) -> Option<TouchEvent> {
         let previous = match next_state {
@@ -207,7 +201,7 @@ impl TouchTracker {
         };
         let event_timestamp = contact
             .last_timestamp
-            .map(|previous| timestamp.map_or(previous, |sample| sample.max(previous)));
+            .map(|previous| timestamp.max(previous));
         Some(TouchEvent {
             id: contact.id,
             phase,
@@ -224,12 +218,17 @@ impl TouchTracker {
     ///
     /// `collect_samples` is invoked only when contact coordinates are needed and
     /// must return samples in oldest-first order.
+    ///
+    /// `received_at` stands in for a sample time Windows did not report. Repeating
+    /// the previous sample's time instead would hide a pause before the release,
+    /// and the recognizer would fling a finger that had already stopped.
     fn handle_message(
         &mut self,
         pointer_id: u16,
         message: PointerMessage,
         canceled: bool,
         device: PointerDevice,
+        received_at: Instant,
         collect_samples: impl FnOnce() -> SmallVec<[TouchSample; 8]>,
     ) -> PointerHandling {
         let mut events = SmallVec::new();
@@ -286,7 +285,7 @@ impl TouchTracker {
                         pointer_id,
                         TouchPhase::Cancelled,
                         None,
-                        None,
+                        received_at,
                         Some(TrackedPointer::Ended),
                     ) {
                         events.push(event);
@@ -325,9 +324,12 @@ impl TouchTracker {
                     } else {
                         None
                     };
-                    if let Some(event) =
-                        self.update_active(pointer_id, sample.position, predicted, sample.timestamp)
-                    {
+                    if let Some(event) = self.update_active(
+                        pointer_id,
+                        sample.position,
+                        predicted,
+                        sample.timestamp.unwrap_or(received_at),
+                    ) {
                         events.push(event);
                     }
                 }
@@ -348,7 +350,7 @@ impl TouchTracker {
                             pointer_id,
                             TouchPhase::Cancelled,
                             None,
-                            None,
+                            received_at,
                             Some(TrackedPointer::Ended),
                         ) {
                             events.push(event);
@@ -365,7 +367,7 @@ impl TouchTracker {
                                 pointer_id,
                                 sample.position,
                                 predicted,
-                                sample.timestamp,
+                                sample.timestamp.unwrap_or(received_at),
                             ) {
                                 events.push(event);
                             }
@@ -386,7 +388,7 @@ impl TouchTracker {
                             pointer_id,
                             TouchPhase::Cancelled,
                             None,
-                            None,
+                            received_at,
                             Some(TrackedPointer::Ended),
                         ) {
                             events.push(event);
@@ -399,7 +401,7 @@ impl TouchTracker {
                                     pointer_id,
                                     sample.position,
                                     None,
-                                    sample.timestamp,
+                                    sample.timestamp.unwrap_or(received_at),
                                 ) {
                                     events.push(event);
                                 }
@@ -408,7 +410,7 @@ impl TouchTracker {
                                 pointer_id,
                                 TouchPhase::Ended,
                                 Some(last.position),
-                                last.timestamp,
+                                last.timestamp.unwrap_or(received_at),
                                 Some(TrackedPointer::Ended),
                             ) {
                                 events.push(event);
@@ -417,7 +419,7 @@ impl TouchTracker {
                             pointer_id,
                             TouchPhase::Ended,
                             None,
-                            None,
+                            received_at,
                             Some(TrackedPointer::Ended),
                         ) {
                             events.push(event);
@@ -555,7 +557,10 @@ fn screen_to_logical(hwnd: HWND, mut screen_pt: POINT, scale_factor: f32) -> Opt
 }
 
 impl WindowsWindowInner {
-    fn enqueue_touch_events(self: &Rc<Self>, events: impl IntoIterator<Item = TouchEvent>) {
+    pub(super) fn enqueue_touch_events(
+        self: &Rc<Self>,
+        events: impl IntoIterator<Item = TouchEvent>,
+    ) {
         let should_spawn = {
             let mut queue = self.state.touch_dispatch.borrow_mut();
             let before = queue.events.len();
@@ -578,37 +583,37 @@ impl WindowsWindowInner {
             .executor
             .spawn(async move {
                 if let Some(window) = window.upgrade() {
+                    window.state.touch_dispatch.borrow_mut().scheduled = false;
                     window.drain_touch_events();
                 }
             })
             .detach();
     }
 
-    fn drain_touch_events(&self) {
-        struct ResetScheduled<'a>(&'a RefCell<TouchDispatchQueue>);
-        impl Drop for ResetScheduled<'_> {
-            fn drop(&mut self) {
-                self.0.borrow_mut().scheduled = false;
-            }
-        }
-        let _reset = ResetScheduled(&self.state.touch_dispatch);
-
+    /// Delivers queued touches in order.
+    ///
+    /// Keyboard and mouse messages reach GPUI synchronously, so their handlers
+    /// call this first: otherwise a key pressed after a tap could overtake it and
+    /// go to the previously focused element.
+    pub(super) fn drain_touch_events(&self) {
         loop {
             if self.destroyed.get() {
                 self.state.touch_dispatch.borrow_mut().events.clear();
                 return;
             }
-            let Some(event) = self.state.touch_dispatch.borrow_mut().events.pop_front() else {
+            // While another event is being delivered, leave the touches queued for
+            // the delivery in progress or the next drain.
+            let Some(mut func) = self.state.callbacks.input.take() else {
                 return;
             };
-            if let Some(mut func) = self.state.callbacks.input.take() {
+            let event = self.state.touch_dispatch.borrow_mut().events.pop_front();
+            let drained = event.is_none();
+            if let Some(event) = event {
                 func(PlatformInput::Touch(event));
-                self.state.callbacks.input.set(Some(func));
-            } else {
-                log::warn!(
-                    "dropped touch event {:?}: input callback is in use",
-                    event.phase
-                );
+            }
+            self.state.callbacks.input.set(Some(func));
+            if drained {
+                return;
             }
         }
     }
@@ -630,6 +635,7 @@ impl WindowsWindowInner {
             WM_POINTERLEAVE => PointerMessage::Leave,
             _ => return None,
         };
+        let received_at = Instant::now();
         let canceled = (u32::from(wparam.hiword()) & POINTER_MESSAGE_FLAG_CANCELED) != 0;
 
         let mut info = POINTER_INFO::default();
@@ -649,6 +655,7 @@ impl WindowsWindowInner {
             message,
             canceled,
             device,
+            received_at,
             || {
                 if has_info {
                     let history =
@@ -708,7 +715,25 @@ mod tests {
         device: PointerDevice,
         samples: &[TouchSample],
     ) -> PointerHandling {
-        tracker.handle_message(pointer_id, message, false, device, || {
+        send_at(
+            tracker,
+            pointer_id,
+            message,
+            device,
+            Instant::now(),
+            samples,
+        )
+    }
+
+    fn send_at(
+        tracker: &mut TouchTracker,
+        pointer_id: u16,
+        message: PointerMessage,
+        device: PointerDevice,
+        received_at: Instant,
+        samples: &[TouchSample],
+    ) -> PointerHandling {
+        tracker.handle_message(pointer_id, message, false, device, received_at, || {
             SmallVec::from_slice(samples)
         })
     }
@@ -1161,6 +1186,7 @@ mod tests {
             PointerMessage::Update,
             true,
             PointerDevice::Unknown,
+            Instant::now(),
             SmallVec::new,
         );
         assert!(canceled_update.consume);
@@ -1183,6 +1209,7 @@ mod tests {
     fn timestamps_stay_consistent_per_contact() {
         let mut tracker = TouchTracker::default();
         let t0 = Instant::now();
+        let received_at = t0 + Duration::from_millis(4);
         let t1 = t0 + Duration::from_millis(8);
 
         // Contact started with a timestamp keeps `Some` through fallback moves and cancel.
@@ -1195,14 +1222,15 @@ mod tests {
         );
         assert_eq!(down.events[0].timestamp, Some(t0));
 
-        let moved_missing_ts = send(
+        let moved_missing_ts = send_at(
             &mut tracker,
             1,
             PointerMessage::Update,
             PointerDevice::Touch,
+            received_at,
             &[sample(15., 20., None)],
         );
-        assert_eq!(moved_missing_ts.events[0].timestamp, Some(t0));
+        assert_eq!(moved_missing_ts.events[0].timestamp, Some(received_at));
 
         let moved_later = send(
             &mut tracker,
@@ -1249,6 +1277,37 @@ mod tests {
             &[sample(20., 30., Some(t1))],
         );
         assert_eq!(ended.events[0].timestamp, None);
+    }
+
+    #[test]
+    fn release_without_a_sample_time_keeps_the_pause_before_it() {
+        let moved_at = Instant::now();
+        let released_at = moved_at + Duration::from_millis(200);
+        // `GetPointerInfo` failed: the release has either only the `lParam`
+        // position or, if that could not be converted, no sample at all.
+        for release in [&[sample(10., 90., None)][..], &[]] {
+            let mut tracker = TouchTracker::default();
+            for (message, y) in [(PointerMessage::Down, 10.), (PointerMessage::Update, 90.)] {
+                send(
+                    &mut tracker,
+                    1,
+                    message,
+                    PointerDevice::Touch,
+                    &[sample(10., y, Some(moved_at))],
+                );
+            }
+            let up = send_at(
+                &mut tracker,
+                1,
+                PointerMessage::Up,
+                PointerDevice::Unknown,
+                released_at,
+                release,
+            );
+            assert_eq!(up.events.len(), 1);
+            assert_eq!(up.events[0].phase, TouchPhase::Ended);
+            assert_eq!(up.events[0].timestamp, Some(released_at));
+        }
     }
 
     #[test]
